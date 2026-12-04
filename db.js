@@ -1,0 +1,107 @@
+// נוסף: גישה למסד הנתונים. אם יש משתנה סביבה DATABASE_URL - משתמשים ב-PostgreSQL (SQL) של Render.
+// נוסף: אם אין - משתמשים בזיכרון (נמחק בכל הפעלה), כדי שאפשר יהיה לנסות את השרת במחשב בלי מסד נתונים.
+
+// ---------- נוסף: PostgreSQL ----------
+function createPostgres() { // נוסף: בונה את אובייקט הגישה ל-PostgreSQL
+  const { Pool } = require("pg"); // נוסף: ספריית PostgreSQL (נטענת רק כשבאמת צריך אותה)
+  const pool = new Pool({ // נוסף: "בריכת" חיבורים למסד הנתונים
+    connectionString: process.env.DATABASE_URL, // נוסף: כתובת המסד (מ-Render)
+    ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized: false }, // נוסף: חיבור מוצפן (אפשר לכבות עם DATABASE_SSL=false)
+  }); // נוסף: סוף ההגדרות
+
+  return { // נוסף: הפונקציות שהשרת משתמש בהן
+    async init() { // נוסף: יוצרת את הטבלאות אם הן עדיין לא קיימות
+      await pool.query(`CREATE TABLE IF NOT EXISTS users (
+        username   TEXT PRIMARY KEY,
+        salt       TEXT NOT NULL,
+        hash       TEXT NOT NULL,
+        wins       INTEGER NOT NULL DEFAULT 0,
+        losses     INTEGER NOT NULL DEFAULT 0,
+        draws      INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`); // נוסף: טבלת משתמשים - שם, סיסמה מוצפנת (salt + hash) וסטטיסטיקה
+      await pool.query(`CREATE TABLE IF NOT EXISTS games (
+        id        SERIAL PRIMARY KEY,
+        player1   TEXT NOT NULL,
+        player2   TEXT NOT NULL,
+        winner    TEXT,
+        reason    TEXT NOT NULL,
+        settings  JSONB NOT NULL,
+        code      JSONB NOT NULL,
+        moves     INTEGER NOT NULL,
+        played_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`); // נוסף: טבלת משחקים - מי שיחק, מי ניצח (NULL = תיקו), הגדרות, הקוד, וזמן
+    }, // נוסף: סוף init
+
+    async getUser(name) { // נוסף: מחזירה משתמש לפי שם (או undefined)
+      const r = await pool.query("SELECT username, salt, hash FROM users WHERE username = $1", [name]); // נוסף: שאילתת SQL עם פרמטר (בטוח מפני SQL injection)
+      return r.rows[0]; // נוסף: השורה הראשונה או undefined
+    }, // נוסף: סוף getUser
+
+    async createUser(name, salt, hash) { // נוסף: יוצרת משתמש חדש (מחזירה false אם השם תפוס)
+      const r = await pool.query("INSERT INTO users (username, salt, hash) VALUES ($1, $2, $3) ON CONFLICT (username) DO NOTHING", [name, salt, hash]); // נוסף: מוסיף שורה, ואם השם קיים לא עושה כלום
+      return r.rowCount === 1; // נוסף: true אם נוסף משתמש
+    }, // נוסף: סוף createUser
+
+    async recordGame(g) { // נוסף: שומרת משחק שנגמר ומעדכנת נצחונות / הפסדים / תיקו
+      const client = await pool.connect(); // נוסף: לוקח חיבור אחד מהבריכה (כדי לבצע טרנזקציה)
+      try { // נוסף: מנסה
+        await client.query("BEGIN"); // נוסף: מתחיל טרנזקציה - או שהכול נשמר או שום דבר
+        await client.query("INSERT INTO games (player1, player2, winner, reason, settings, code, moves) VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7)", [g.player1, g.player2, g.winner, g.reason, JSON.stringify(g.settings), JSON.stringify(g.code), g.moves]); // נוסף: שומר את המשחק בטבלת games
+        if (g.winner === null) { // נוסף: תיקו
+          await client.query("UPDATE users SET draws = draws + 1 WHERE username = ANY($1)", [[g.player1, g.player2]]); // נוסף: מוסיף תיקו לשני השחקנים
+        } else { // נוסף: יש מנצח
+          const loser = g.winner === g.player1 ? g.player2 : g.player1; // נוסף: המפסיד הוא השחקן השני
+          await client.query("UPDATE users SET wins = wins + 1 WHERE username = $1", [g.winner]); // נוסף: מוסיף נצחון למנצח
+          await client.query("UPDATE users SET losses = losses + 1 WHERE username = $1", [loser]); // נוסף: מוסיף הפסד למפסיד
+        } // נוסף: סוף ה-else
+        await client.query("COMMIT"); // נוסף: מאשר את הטרנזקציה
+      } catch (err) { // נוסף: אם משהו נכשל
+        await client.query("ROLLBACK"); // נוסף: מבטל את כל מה שנעשה בטרנזקציה
+        throw err; // נוסף: מעביר את השגיאה הלאה
+      } finally { // נוסף: תמיד
+        client.release(); // נוסף: מחזיר את החיבור לבריכה
+      } // נוסף: סוף try
+    }, // נוסף: סוף recordGame
+
+    async getStats(name) { // נוסף: מחזירה סטטיסטיקה אישית, טבלת מובילים והיסטוריית משחקים
+      const me = await pool.query("SELECT wins, losses, draws FROM users WHERE username = $1", [name]); // נוסף: הסטטיסטיקה שלי
+      const top = await pool.query("SELECT username, wins, losses, draws FROM users WHERE wins + losses + draws > 0 ORDER BY wins DESC, losses ASC, username ASC LIMIT 10"); // נוסף: 10 השחקנים המובילים
+      const history = await pool.query("SELECT player1, player2, winner, to_char(played_at, 'YYYY-MM-DD HH24:MI') AS played_at FROM games WHERE player1 = $1 OR player2 = $1 ORDER BY id DESC LIMIT 10", [name]); // נוסף: 10 המשחקים האחרונים שלי
+      return { me: me.rows[0] || { wins: 0, losses: 0, draws: 0 }, top: top.rows, history: history.rows }; // נוסף: מחזיר הכול ביחד
+    }, // נוסף: סוף getStats
+  }; // נוסף: סוף האובייקט
+} // נוסף: סוף createPostgres
+
+// ---------- נוסף: זיכרון (לבדיקות מקומיות) ----------
+function createMemory() { // נוסף: אותה ממשק כמו PostgreSQL, אבל בזיכרון
+  const users = new Map(); // נוסף: משתמשים לפי שם
+  const games = []; // נוסף: רשימת משחקים
+  return { // נוסף: הפונקציות
+    async init() { console.log("אין DATABASE_URL - משתמשים במסד נתונים בזיכרון (הנתונים יימחקו כשהשרת נכבה)"); }, // נוסף: אין מה ליצור
+    async getUser(name) { return users.get(name); }, // נוסף: מחזיר משתמש
+    async createUser(name, salt, hash) { // נוסף: יוצר משתמש
+      if (users.has(name)) return false; // נוסף: השם תפוס
+      users.set(name, { username: name, salt, hash, wins: 0, losses: 0, draws: 0 }); // נוסף: שומר
+      return true; // נוסף: הצליח
+    }, // נוסף: סוף createUser
+    async recordGame(g) { // נוסף: שומר משחק ומעדכן סטטיסטיקה
+      games.push({ ...g, played_at: new Date().toISOString().slice(0, 16).replace("T", " ") }); // נוסף: מוסיף לרשימה עם זמן
+      const loser = g.winner === g.player1 ? g.player2 : g.player1; // נוסף: המפסיד
+      const bump = (name, field) => { const u = users.get(name); if (u) u[field]++; }; // נוסף: מגדיל מונה אצל משתמש
+      if (g.winner === null) { bump(g.player1, "draws"); if (g.player2 !== g.player1) bump(g.player2, "draws"); } // נוסף: תיקו לשניים
+      else { bump(g.winner, "wins"); bump(loser, "losses"); } // נוסף: נצחון והפסד
+    }, // נוסף: סוף recordGame
+    async getStats(name) { // נוסף: סטטיסטיקה
+      const u = users.get(name) || { wins: 0, losses: 0, draws: 0 }; // נוסף: הסטטיסטיקה שלי
+      const top = [...users.values()].filter((x) => x.wins + x.losses + x.draws > 0) // נוסף: רק מי ששיחק
+        .sort((a, b) => b.wins - a.wins || a.losses - b.losses || a.username.localeCompare(b.username)) // נוסף: מיון כמו ב-SQL
+        .slice(0, 10).map(({ username, wins, losses, draws }) => ({ username, wins, losses, draws })); // נוסף: 10 ראשונים
+      const history = games.filter((g) => g.player1 === name || g.player2 === name).reverse().slice(0, 10) // נוסף: 10 משחקים אחרונים שלי
+        .map(({ player1, player2, winner, played_at }) => ({ player1, player2, winner, played_at })); // נוסף: רק השדות הרלוונטיים
+      return { me: { wins: u.wins, losses: u.losses, draws: u.draws }, top, history }; // נוסף: מחזיר הכול
+    }, // נוסף: סוף getStats
+  }; // נוסף: סוף האובייקט
+} // נוסף: סוף createMemory
+
+module.exports = process.env.DATABASE_URL ? createPostgres() : createMemory(); // נוסף: בוחר PostgreSQL אם יש DATABASE_URL, אחרת זיכרון

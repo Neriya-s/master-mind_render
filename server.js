@@ -1,0 +1,156 @@
+// נוסף: שרת Node.js שמחליף את שרת הפייתון. מגיש את דף המשחק, מנהל משחקי WebSocket ושומר נתונים ב-SQL.
+const http = require("http"); // נוסף: שרת HTTP מובנה של Node
+const path = require("path"); // נוסף: עבודה עם נתיבי קבצים
+const crypto = require("crypto"); // נוסף: הצפנת סיסמאות והגרלת מי מתחיל
+const express = require("express"); // נוסף: ספרייה שמגישה את קבצי המשחק לדפדפן
+const { WebSocketServer } = require("ws"); // נוסף: ספריית WebSocket
+const db = require("./db"); // נוסף: הגישה למסד הנתונים (SQL)
+const logic = require("./game-logic"); // נוסף: לוגיקת המשחק
+
+const PORT = process.env.PORT || 3000; // נוסף: Render קובע את הפורט במשתנה PORT (במחשב שלך - 3000)
+const PUBLIC_DIR = path.join(__dirname, "public"); // נוסף: התיקייה עם דף המשחק, ה-JS והתמונות
+const GAME_PAGE = "HTML_Bullseye_project_claude.html"; // נוסף: קובץ המשחק שמוגש בכתובת הראשית (/)
+const NAME_RE = /^[\p{L}\p{N}_]{2,20}$/u; // נוסף: שם משתמש: 2-20 אותיות / ספרות / קו תחתון (מונע תווים מסוכנים)
+
+const app = express(); // נוסף: אפליקציית האינטרנט
+app.use(express.static(PUBLIC_DIR)); // נוסף: מגיש את כל הקבצים שבתיקיית public (JS, תמונות)
+app.get("/", (req, res) => res.sendFile(path.join(PUBLIC_DIR, GAME_PAGE))); // נוסף: הכתובת הראשית מגישה את דף המשחק - בלי שם קובץ
+
+const server = http.createServer(app); // נוסף: שרת HTTP אחד גם לדף וגם ל-WebSocket (Render נותן פורט אחד)
+const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 }); // נוסף: שרת ה-WebSocket (הודעות עד 64KB)
+let waiting = null; // נוסף: שחקן שמחכה ליריב
+
+function send(p, data) { // נוסף: שולחת הודעת JSON לשחקן
+  if (p.ws.readyState === 1) p.ws.send(JSON.stringify(data)); // נוסף: רק אם החיבור פתוח (1 = OPEN)
+} // נוסף: סוף הפונקציה
+
+function hashPassword(password, salt) { // נוסף: מצפינה סיסמה (scrypt) - אף פעם לא שומרים סיסמה גלויה
+  return new Promise((resolve, reject) => crypto.scrypt(password, salt, 32, (err, key) => (err ? reject(err) : resolve(key.toString("hex"))))); // נוסף: מחזירה את ההצפנה כטקסט
+} // נוסף: סוף הפונקציה
+
+function saveGame(game, winner, reason) { // נוסף: שומרת משחק שנגמר במסד הנתונים (ברקע)
+  db.recordGame({ player1: game.players[0].name, player2: game.players[1].name, winner, reason, settings: game.settings, code: game.code, moves: game.moves[0] + game.moves[1] }) // נוסף: שולח למסד הנתונים
+    .catch((err) => console.error("שגיאת מסד נתונים:", err.message)); // נוסף: אם נכשל - רק מדפיסים, המשחק לא נפגע
+} // נוסף: סוף הפונקציה
+
+function endGame(p) { // נוסף: מסיימת משחק כששחקן עוזב או מתנתק
+  const game = p.game; // נוסף: המשחק של השחקן
+  if (!game) return; // נוסף: אין משחק
+  const opponent = game.players[1 - p.idx]; // נוסף: היריב
+  game.players.forEach((x) => { x.game = null; x.idx = null; }); // נוסף: מנתק את שני השחקנים מהמשחק
+  if (!game.over) { // נוסף: אם המשחק עוד לא נגמר - היריב מנצח בגלל עזיבה
+    game.over = true; // נוסף: מסמן שנגמר
+    send(opponent, { type: "game_over", result: "win", color: "blue", code: game.code, reason: "opponent_left" }); // נוסף: מודיע ליריב שניצח וחושף את הקוד
+    if (game.moves[0] + game.moves[1] > 0) saveGame(game, opponent.name, "opponent_left"); // נוסף: שומר רק אם כבר שוחקו ניחושים (כדי שאי אפשר "לחטוף" נצחון בעזיבה מיידית)
+  } // נוסף: סוף ה-if
+} // נוסף: סוף הפונקציה
+
+async function handleLogin(p, msg) { // נוסף: התחברות (שם חדש נרשם אוטומטית)
+  const name = String(msg.username ?? "").trim(); // נוסף: שם המשתמש
+  const password = String(msg.password ?? ""); // נוסף: הסיסמה
+  if (!NAME_RE.test(name)) return send(p, { type: "error", message: "שם משתמש: 2-20 אותיות, ספרות או _" }); // נוסף: בדיקת שם
+  if (password.length < 4) return send(p, { type: "error", message: "הסיסמה חייבת להכיל לפחות 4 תווים" }); // נוסף: בדיקת סיסמה
+  let user = await db.getUser(name); // נוסף: מחפש את המשתמש במסד הנתונים
+  if (!user) { // נוסף: משתמש חדש
+    const salt = crypto.randomBytes(16).toString("hex"); // נוסף: "מלח" אקראי לסיסמה
+    const created = await db.createUser(name, salt, await hashPassword(password, salt)); // נוסף: שומר משתמש חדש עם סיסמה מוצפנת
+    if (created) { p.name = name; return send(p, { type: "auth_ok", username: name }); } // נוסף: נרשם והתחבר
+    user = await db.getUser(name); // נוסף: מישהו אחר הספיק ליצור את השם - בודקים אותו כמשתמש קיים
+  } // נוסף: סוף ה-if
+  const hash = await hashPassword(password, user.salt); // נוסף: מצפין את הסיסמה שהוקלדה
+  const ok = crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(user.hash)); // נוסף: משווה להצפנה השמורה
+  if (!ok) return send(p, { type: "error", message: "סיסמה שגויה" }); // נוסף: סיסמה שגויה
+  p.name = name; // נוסף: מחובר
+  send(p, { type: "auth_ok", username: name }); // נוסף: מודיע ללקוח
+} // נוסף: סוף הפונקציה
+
+function handleFindMatch(p, msg) { // נוסף: חיפוש יריב
+  const settings = logic.cleanSettings(msg.settings); // נוסף: בודק את ההגדרות שהלקוח שלח
+  if (!settings) return send(p, { type: "error", message: "הגדרות משחק לא חוקיות" }); // נוסף: הגדרות לא חוקיות
+  p.settings = settings; // נוסף: שומר את ההגדרות של השחקן
+  if (p.game) return send(p, { type: "error", message: "אתה כבר במשחק" }); // נוסף: כבר במשחק
+  if (waiting === null || waiting === p) { waiting = p; return send(p, { type: "waiting" }); } // נוסף: אין יריב - מחכים
+  const opponent = waiting; // נוסף: יש שחקן שמחכה - הוא היריב
+  waiting = null; // נוסף: התור ריק
+  const turn = crypto.randomInt(2); // נוסף: מי מתחיל (0 או 1)
+  const players = [opponent, p]; // נוסף: שני השחקנים
+  const settingsUsed = players[turn].settings; // נוסף: משתמשים בהגדרות של מי שמתחיל
+  const game = { players, turn, settings: settingsUsed, code: logic.makeCode(settingsUsed), moves: [0, 0], solved: [false, false], over: false }; // נוסף: מצב המשחק - הקוד הסודי נשמר רק כאן
+  players.forEach((player, i) => { player.game = game; player.idx = i; }); // נוסף: מחבר כל שחקן למשחק
+  console.log(`משחק חדש: ${opponent.name} נגד ${p.name} | קוד: ${JSON.stringify(game.code)} | הגדרות: ${JSON.stringify(game.settings)}`); // נוסף: מדפיס ביומן השרת (ב-Render: לשונית Logs) מי נגד מי ומה הקוד
+  players.forEach((player, i) => send(player, { type: "match_start", opponent: players[1 - i].name, your_turn: game.turn === i, settings: game.settings })); // נוסף: מודיע לשניהם (הקוד לא נשלח)
+} // נוסף: סוף הפונקציה
+
+function handleMove(p, msg) { // נוסף: ניחוש של שחקן
+  const game = p.game; // נוסף: המשחק של השחקן
+  if (!game) return send(p, { type: "error", message: "אתה לא במשחק" }); // נוסף: לא במשחק
+  if (game.over) return send(p, { type: "error", message: "המשחק נגמר" }); // נוסף: המשחק נגמר
+  if (game.turn !== p.idx) return send(p, { type: "error", message: "זה לא התור שלך" }); // נוסף: לא התור שלו
+  if (!logic.validMove(msg.move, game.settings)) return send(p, { type: "error", message: "ניחוש לא תקין" }); // נוסף: ניחוש לא תקין
+  const move = msg.move; // נוסף: הניחוש
+  const bulls = logic.countBull(game.code, move); // נוסף: השרת מחשב כמה "בול"
+  const bullseyes = logic.countBullseye(game.code, move); // נוסף: השרת מחשב כמה "בול פגיעה"
+  game.moves[p.idx] += 1; // נוסף: סופר את הניחוש
+  if (bullseyes === game.settings.code_length) game.solved[p.idx] = true; // נוסף: השחקן ניחש את הקוד
+  const results = logic.gameResults(game); // נוסף: בודק אם המשחק נגמר
+  game.turn = 1 - p.idx; // נוסף: התור עובר ליריב
+  const opponent = game.players[game.turn]; // נוסף: היריב
+  send(p, { type: "move_ok", your_turn: false, bulls, bullseyes }); // נוסף: שולח לשחקן את התשובה של השרת
+  send(opponent, { type: "opponent_move", move, your_turn: results === null, bulls, bullseyes }); // נוסף: שולח ליריב את הניחוש והתשובה (אין תור אם המשחק נגמר)
+  if (results) { // נוסף: המשחק נגמר
+    game.over = true; // נוסף: מסמן שנגמר
+    game.players.forEach((player, i) => send(player, { type: "game_over", result: results[i][0], color: results[i][1], code: game.code })); // נוסף: שולח לכל אחד תוצאה וחושף את הקוד
+    const winnerIndex = results.findIndex((r) => r[0] === "win"); // נוסף: אינדקס המנצח (או -1 בתיקו)
+    saveGame(game, winnerIndex === -1 ? null : game.players[winnerIndex].name, "finished"); // נוסף: שומר במסד הנתונים
+  } // נוסף: סוף ה-if
+} // נוסף: סוף הפונקציה
+
+async function handleStats(p) { // נוסף: מחזירה ללקוח נתונים מהמסד (סטטיסטיקה, מובילים, היסטוריה)
+  try { // נוסף: מנסה
+    send(p, { type: "stats", ...(await db.getStats(p.name)) }); // נוסף: שולף מ-SQL ושולח ללקוח
+  } catch (err) { // נוסף: אם נכשל
+    console.error("שגיאת מסד נתונים:", err.message); // נוסף: מדפיס ביומן
+    send(p, { type: "error", message: "שגיאה בקריאת הנתונים" }); // נוסף: מודיע ללקוח
+  } // נוסף: סוף try
+} // נוסף: סוף הפונקציה
+
+wss.on("connection", (ws) => { // נוסף: בכל פעם שדפדפן מתחבר
+  const p = { ws, name: null, game: null, idx: null, settings: null }; // נוסף: אובייקט השחקן
+  ws.isAlive = true; // נוסף: מסמן שהחיבור חי (לבדיקת הלב)
+  ws.on("pong", () => { ws.isAlive = true; }); // נוסף: הדפדפן ענה ל-ping - החיבור חי
+
+  ws.on("message", async (raw) => { // נוסף: בכל הודעה מהדפדפן
+    let msg; // נוסף: ההודעה אחרי פענוח
+    try { msg = JSON.parse(raw.toString()); } catch { return send(p, { type: "error", message: "הודעה לא תקינה" }); } // נוסף: מפענח JSON
+    if (!msg || typeof msg.type !== "string") return send(p, { type: "error", message: "הודעה לא תקינה" }); // נוסף: חייב להיות שדה type
+    try { // נוסף: מנסה לטפל בהודעה
+      if (msg.type === "login" && !p.name) await handleLogin(p, msg); // נוסף: התחברות
+      else if (!p.name) send(p, { type: "error", message: "צריך להתחבר קודם" }); // נוסף: כל השאר דורש התחברות
+      else if (msg.type === "find_match") handleFindMatch(p, msg); // נוסף: חיפוש יריב
+      else if (msg.type === "move") handleMove(p, msg); // נוסף: ניחוש
+      else if (msg.type === "stats") await handleStats(p); // נוסף: בקשת נתונים מהמסד
+      else if (msg.type === "leave") { if (waiting === p) waiting = null; endGame(p); send(p, { type: "left" }); } // נוסף: עזיבת משחק / ביטול חיפוש
+      else send(p, { type: "error", message: `פעולה לא מוכרת: ${msg.type}` }); // נוסף: סוג הודעה לא מוכר
+    } catch (err) { // נוסף: שגיאה לא צפויה
+      console.error(err); // נוסף: מדפיס ביומן
+      send(p, { type: "error", message: "שגיאת שרת" }); // נוסף: מודיע ללקוח
+    } // נוסף: סוף try
+  }); // נוסף: סוף message
+
+  ws.on("close", () => { // נוסף: כשהחיבור נסגר
+    if (waiting === p) waiting = null; // נוסף: אם חיכה ליריב - מוציאים מהתור
+    endGame(p); // נוסף: מסיים משחק פעיל
+  }); // נוסף: סוף close
+}); // נוסף: סוף connection
+
+setInterval(() => { // נוסף: כל 30 שניות
+  wss.clients.forEach((c) => { // נוסף: עובר על כל החיבורים
+    if (!c.isAlive) return c.terminate(); // נוסף: לא ענה בפעם הקודמת - סוגר
+    c.isAlive = false; // נוסף: מסמן "ממתין לתשובה"
+    c.ping(); // נוסף: שולח ping (גם שומר שהחיבור לא ייסגר בגלל חוסר פעילות)
+  }); // נוסף: סוף forEach
+}, 30000); // נוסף: 30 שניות
+
+db.init() // נוסף: יוצר טבלאות אם צריך
+  .then(() => server.listen(PORT, () => console.log(`השרת רץ על פורט ${PORT}`))) // נוסף: מפעיל את השרת
+  .catch((err) => { console.error("שגיאה בהתחברות למסד הנתונים:", err.message); process.exit(1); }); // נוסף: אם אין חיבור למסד - מדפיס ויוצא
