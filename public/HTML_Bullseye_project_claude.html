@@ -366,8 +366,10 @@
         }
         .end_overlay {
             position: fixed;
-            width: 100%;
-            height: 100%;
+            overflow: hidden;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
             background-color: rgba(0,0,0,0.6);
             display: none;
             cursor: pointer;
@@ -377,13 +379,14 @@
             z-index: 10;
         }
         .end_overlay_main{
+            inset:0;
+            margin:auto;
             width:500px;
             height:500px;
-            inset:0;
             background-color:lightblue;
             opacity:0.8;
             text-align:center;
-            position:absolute;
+            position:fixed;
         }
         .center_horizontally {
             position: absolute;
